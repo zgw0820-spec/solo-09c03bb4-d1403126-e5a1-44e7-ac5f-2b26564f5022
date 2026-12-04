@@ -1,0 +1,71 @@
+# 缩略图服务轮换演练 —— 整套环境
+#   docker compose up --build
+# 打开 http://localhost:8000 即可使用演练页。
+# 停止：docker compose down            （保留数据卷，重启后续算）
+# 彻底重置：docker compose down -v
+services:
+  collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: thumb-rotation-demo:latest
+    container_name: thumb-demo-collector
+    environment:
+      DATA_DIR: /data
+      COLLECTOR_URL: http://collector:8000
+      SUPERVISOR_URL: http://worker:8081
+      SELF_URL: http://127.0.0.1:8000
+      NORMAL_WORK_SECONDS: "0.6"
+      DELAYED_WORK_SECONDS: "10"
+    ports:
+      - "8000:8000"
+    volumes:
+      - collector-data:/data
+      - thumbnails:/data/thumbnails
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status==200 else 1)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  worker:
+    image: thumb-rotation-demo:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: thumb-demo-worker
+    # 覆盖镜像默认的 collector CMD：本服务运行代次进程监管器。
+    command: ["python", "-m", "app.supervisor"]
+    depends_on:
+      collector:
+        condition: service_healthy
+    environment:
+      DATA_DIR: /data
+      COLLECTOR_URL: http://collector:8000
+      WORKER_NAME: thumb-worker
+      SUPERVISOR_HOST: "0.0.0.0"
+      SUPERVISOR_PORT: "8081"
+      NORMAL_WORK_SECONDS: "0.6"
+      DELAYED_WORK_SECONDS: "10"
+      WORKER_THREADS: "2"
+      HEARTBEAT_INTERVAL: "2"
+    ports:
+      # 便于宿主机直接查看监管器状态 / 手动触发轮换
+      - "8081:8081"
+    volumes:
+      - thumbnails:/data/thumbnails
+      - worker-state:/data/worker-state
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5).status==200 else 1)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  collector-data:
+  thumbnails:
+  worker-state:

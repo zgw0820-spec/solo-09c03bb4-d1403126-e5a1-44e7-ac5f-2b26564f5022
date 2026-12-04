@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缩略图服务 · 工作进程轮换演练</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #141b33;
+    --panel-2: #1b2444;
+    --line: #2a3560;
+    --text: #e8ecff;
+    --muted: #9aa6d0;
+    --accent: #5b8cff;
+    --green: #2fce8e;
+    --amber: #f5b544;
+    --red: #ff6b6b;
+    --violet: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: radial-gradient(1200px 600px at 80% -10%, #1c2a5c 0%, var(--bg) 55%);
+    color: var(--text); font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 18px 24px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  header .sub { color: var(--muted); font-size: 13px; width: 100%; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--panel-2); font-size: 12.5px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.pause { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.bad { background: var(--red); }
+  .wrap { padding: 8px 24px 40px; max-width: 1440px; margin: 0 auto; }
+  .grid { display: grid; gap: 14px; }
+  .grid.cols-4 { grid-template-columns: repeat(4, minmax(0,1fr)); }
+  .grid.cols-2 { grid-template-columns: 1fr 1fr; }
+  .grid.main { grid-template-columns: 380px 1fr; align-items: start; margin-top: 14px; }
+  @media (max-width: 1100px) { .grid.cols-4 { grid-template-columns: repeat(2,1fr); } .grid.main, .grid.cols-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: linear-gradient(180deg, var(--panel) 0%, #121a36 100%);
+    border: 1px solid var(--line); border-radius: 14px; padding: 16px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: #cdd7ff; display: flex; align-items: center; gap: 8px; }
+  .card h2 .tag { font-size: 11px; color: var(--muted); font-weight: 400; }
+  .stat .label { color: var(--muted); font-size: 12.5px; }
+  .stat .value { font-size: 34px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+  .stat .value small { font-size: 13px; color: var(--muted); font-weight: 400; margin-left: 6px; }
+  .stat.accent .value { color: var(--accent); }
+  .stat.green .value { color: var(--green); }
+  .stat.amber .value { color: var(--amber); }
+  .stat.violet .value { color: var(--violet); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .row:last-child { margin-bottom: 0; }
+  label.field { display: inline-flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  select, input[type=number] {
+    background: #0e1530; color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; font-size: 13px; min-width: 110px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  button {
+    cursor: pointer; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    padding: 9px 14px; border-radius: 9px; font-size: 13px; transition: transform .05s ease, border-color .15s, background .15s;
+  }
+  button:hover { border-color: var(--accent); }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: linear-gradient(180deg, #4f7df0, #3b63d8); border-color: #6f95ff; font-weight: 600; }
+  button.green { background: linear-gradient(180deg, #27b983, #1d9668); border-color: #43d6a0; font-weight: 600; }
+  button.amber { background: linear-gradient(180deg, #e0a53a, #c08422); border-color: #f5c877; color: #1a1305; font-weight: 600; }
+  button.violet { background: linear-gradient(180deg, #8b6cf0, #6d4fd6); border-color: #b39dff; font-weight: 600; }
+  button.ghost { background: transparent; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid #222c52; vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; position: sticky; top: 0; background: var(--panel); }
+  td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+  .table-scroll { max-height: 360px; overflow: auto; border-radius: 8px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; border: 1px solid transparent; white-space: nowrap; }
+  .badge.running { background: rgba(91,140,255,.16); color: #a9c2ff; border-color: rgba(91,140,255,.4); }
+  .badge.draining { background: rgba(245,181,68,.16); color: #ffd98a; border-color: rgba(245,181,68,.45); }
+  .badge.exited { background: rgba(154,166,208,.14); color: #c3cdf2; border-color: rgba(154,166,208,.35); }
+  .badge.starting { background: rgba(167,139,250,.16); color: #d3c6ff; border-color: rgba(167,139,250,.4); }
+  .badge.ok { background: rgba(47,206,142,.16); color: #7fe8c0; border-color: rgba(47,206,142,.45); }
+  .badge.warn { background: rgba(245,181,68,.16); color: #ffd98a; border-color: rgba(245,181,68,.45); }
+  .badge.bad { background: rgba(255,107,107,.16); color: #ffb3b3; border-color: rgba(255,107,107,.45); }
+  .badge.muted { background: rgba(154,166,208,.12); color: var(--muted); border-color: var(--line); }
+  .thumb { width: 64px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); background: #0e1530; display: block; }
+  .thumb-link:hover .thumb { border-color: var(--accent); }
+  pre.metrics {
+    background: #0a0f24; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: #b9c6f5;
+    max-height: 300px; overflow: auto; white-space: pre; margin: 0;
+  }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; max-width: 420px; z-index: 50;
+    background: var(--panel-2); border: 1px solid var(--accent); border-radius: 12px;
+    padding: 12px 16px; box-shadow: 0 12px 40px rgba(0,0,0,.5); font-size: 13px;
+    opacity: 0; transform: translateY(10px); transition: all .25s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { border-color: var(--red); }
+  .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .steps li { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; color: #c6d0f5; }
+  .steps .n {
+    flex: 0 0 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--panel-2); border: 1px solid var(--line); font-size: 12px; color: var(--muted);
+  }
+  .steps li.done .n { background: rgba(47,206,142,.18); border-color: var(--green); color: var(--green); }
+  .steps li.done .txt { color: #9fe8cd; }
+  .steps .live { margin-left: auto; }
+  .muted { color: var(--muted); }
+  .two-col-inner { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 900px) { .two-col-inner { grid-template-columns: 1fr; } }
+  a.link { color: #9db8ff; text-decoration: none; }
+  a.link:hover { text-decoration: underline; }
+  .foot { color: var(--muted); font-size: 12px; margin-top: 18px; text-align: center; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🖼️ 缩略图服务 · 工作进程轮换演练</h1>
+  <span class="pill"><span id="health-dot" class="dot"></span><span id="health-text">收集端连接中…</span></span>
+  <span class="pill">收数状态：<span id="pause-pill" class="badge muted">—</span></span>
+  <span class="pill">监管器：<span id="sup-pill" class="badge muted">—</span></span>
+  <div class="sub">同名工作进程 <b class="mono">thumb-worker</b> 换代：新代接新单，旧代排空手头任务；每代从零累计、幂等上报；暂停只冻结入账，/metrics 持续提供已入账总量。</div>
+</header>
+
+<div class="wrap">
+  <div class="grid cols-4">
+    <div class="card stat green"><div class="label">累计成功件数（已入账 · 跨代续算）</div><div class="value" id="stat-total">–</div></div>
+    <div class="card stat amber"><div class="label">暂停期间暂存待补齐</div><div class="value" id="stat-staged">–</div></div>
+    <div class="card stat accent"><div class="label">任务（待领 / 处理中 / 完成 / 失败）</div><div class="value" id="stat-tasks" style="font-size:22px">–</div></div>
+    <div class="card stat violet"><div class="label">重复上报命中（不去重计数）</div><div class="value" id="stat-dup">–</div></div>
+  </div>
+
+  <div class="grid main">
+    <!-- Left: controls + guide -->
+    <div class="grid" style="gap:14px">
+      <div class="card">
+        <h2>① 派发样例任务 <span class="tag">本地进程用 Pillow 真实生成缩略图</span></h2>
+        <div class="row">
+          <label class="field">类型
+            <select id="task-kind">
+              <option value="normal">普通任务（约 0.6s）</option>
+              <option value="delayed">延时任务（约 12s，用于观察排空）</option>
+            </select>
+          </label>
+          <label class="field">数量
+            <input id="task-count" type="number" min="1" max="20" value="1" style="min-width:80px">
+          </label>
+          <button class="primary" id="btn-dispatch">派发</button>
+        </div>
+        <div class="row">
+          <button class="ghost" data-quick="normal:3">快速：普通 ×3</button>
+          <button class="ghost" data-quick="delayed:2">快速：延时 ×2</button>
+        </div>
+        <div class="hint">提示：先派 2 个延时任务并等它们被旧代领走，再暂停 + 轮换，可完整看到“旧进程做完手头活”。</div>
+      </div>
+
+      <div class="card">
+        <h2>② 收数开关与进程轮换</h2>
+        <div class="row">
+          <button id="btn-pause" class="amber">暂停收数</button>
+          <button id="btn-rotate" class="violet">轮换工作进程（同名新代接新单）</button>
+        </div>
+        <div class="row">
+          <button id="btn-redeliver" class="ghost">重发最近一条上报（幂等演练）</button>
+          <a class="link" href="/metrics" target="_blank">打开 /metrics ↗</a>
+        </div>
+        <div class="hint">暂停后上报仍会被持久暂存，/metrics 显示冻结的已入账总数；恢复时一次性补齐。轮换会先启动新代，再 SIGTERM 旧代优雅排空。</div>
+      </div>
+
+      <div class="card">
+        <h2>演练步骤核对 <span class="tag">状态自动更新</span></h2>
+        <ul class="steps" id="steps">
+          <li data-step="dispatch"><span class="n">1</span><span class="txt">派发任务并看到缩略图生成</span><span class="live" id="step-dispatch"></span></li>
+          <li data-step="pause"><span class="n">2</span><span class="txt">暂停收数，确认 /metrics 总数冻结</span><span class="live" id="step-pause"></span></li>
+          <li data-step="rotate"><span class="n">3</span><span class="txt">轮换：出现第二代同名进程</span><span class="live" id="step-rotate"></span></li>
+          <li data-step="exit"><span class="n">4</span><span class="txt">旧进程完成延时活后退出（见状态）</span><span class="live" id="step-exit"></span></li>
+          <li data-step="catchup"><span class="n">5</span><span class="txt">恢复收数，旧代计数补齐 ✓</span><span class="live" id="step-catchup"></span></li>
+          <li data-step="restart"><span class="n">6</span><span class="txt">重启收集端后总量续算、补发不重复</span><span class="live" id="step-restart"></span></li>
+        </ul>
+        <div class="hint" style="margin-top:10px">第 6 步请运行 <span class="mono">scripts/e2e_check.py</span>（自动全流程校验）或 <span class="mono">docker compose restart collector</span> 后用重发按钮验证。</div>
+      </div>
+    </div>
+
+    <!-- Right: generations, tasks, events, metrics -->
+    <div class="grid" style="gap:14px">
+      <div class="card">
+        <h2>工作进程代次 <span class="tag">两代各自从零累计；同名 thumb-worker</span></h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr>
+              <th>代次</th><th>进程名</th><th>PID / 存活</th><th>状态</th>
+              <th>本代已入账</th><th>暂存</th><th>自报最终</th><th>退出 / 补齐</th><th>最近心跳</th>
+            </tr></thead>
+            <tbody id="gens-body"><tr><td colspan="9" class="muted">等待数据…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col-inner">
+        <div class="card">
+          <h2>最近任务 <span class="tag">实际缩略图</span></h2>
+          <div class="table-scroll" style="max-height:300px">
+            <table>
+              <thead><tr><th>任务</th><th>类型</th><th>状态</th><th>代次</th><th>缩略图</th></tr></thead>
+              <tbody id="tasks-body"><tr><td colspan="5" class="muted">等待数据…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>上报流水 <span class="tag">幂等键 event_id</span></h2>
+          <div class="table-scroll" style="max-height:300px">
+            <table>
+              <thead><tr><th>事件</th><th>代/序</th><th>结果</th><th>重复</th><th>时间</th></tr></thead>
+              <tbody id="events-body"><tr><td colspan="5" class="muted">等待数据…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>/metrics 实时预览 <span class="tag">Prometheus 文本格式 · 暂停时仍返回已入账总数</span></h2>
+        <pre class="metrics" id="metrics-pre">加载中…</pre>
+      </div>
+
+      <div class="card">
+        <h2>操作日志</h2>
+        <div class="table-scroll" style="max-height:180px">
+          <table>
+            <tbody id="log-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    FastAPI + SQLite（持久化幂等）+ Pillow 真实出图 + 进程监管器 · Docker Compose 一键启动 · 校验脚本 <span class="mono">scripts/e2e_check.py</span>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastState = null;
+let busy = false;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtTime(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+}
+function shortId(id, n = 10) { return id && id.length > n ? id.slice(0, n) + "…" : (id || "—"); }
+
+function toast(msg, isErr = false) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (isErr ? " err" : "");
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.className = "toast"; }, 4200);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  let body = null;
+  try { body = await res.json(); } catch (_) { /* non-json */ }
+  if (!res.ok) throw new Error((body && body.error) || `HTTP ${res.status}`);
+  return body;
+}
+
+async function withBusy(btn, fn) {
+  if (busy) return;
+  busy = true;
+  const old = btn ? btn.textContent : null;
+  if (btn) { btn.disabled = true; btn.textContent = "处理中…"; }
+  try { await fn(); } catch (e) { toast("操作失败：" + e.message, true); }
+  finally {
+    busy = false;
+    if (btn) { btn.disabled = false; btn.textContent = old; }
+    refresh();
+  }
+}
+
+// ------------------------------------------------------------ actions
+$("btn-dispatch").addEventListener("click", () => {
+  const kind = $("task-kind").value;
+  const count = Math.max(1, Math.min(20, parseInt($("task-count").value || "1", 10)));
+  withBusy($("btn-dispatch"), async () => {
+    const r = await api("/api/tasks/dispatch", { method: "POST", body: JSON.stringify({ kind, count }) });
+    toast(`已派发 ${r.tasks.length} 个${kind === "delayed" ? "延时" : "普通"}任务（单任务约 ${r.work_seconds}s）`);
+  });
+});
+document.querySelectorAll("[data-quick]").forEach((b) => {
+  b.addEventListener("click", () => {
+    const [kind, count] = b.dataset.quick.split(":");
+    withBusy(b, async () => {
+      const r = await api("/api/tasks/dispatch", { method: "POST", body: JSON.stringify({ kind, count: parseInt(count, 10) }) });
+      toast(`已派发 ${r.tasks.length} 个${kind === "delayed" ? "延时" : "普通"}任务`);
+    });
+  });
+});
+
+$("btn-pause").addEventListener("click", () => {
+  const wantPause = !lastState.paused;
+  withBusy($("btn-pause"), async () => {
+    const r = await api("/api/control/pause", { method: "POST", body: JSON.stringify({ paused: wantPause }) });
+    if (wantPause) toast("已暂停收数：新上报持久暂存，/metrics 仍显示已入账总数");
+    else toast(`已恢复收数：本次补齐暂存上报 ${r.applied_on_resume} 条`);
+  });
+});
+
+$("btn-rotate").addEventListener("click", () => {
+  if (!confirm("将启动同名新代进程接新单，并通知当前旧代优雅排空手头任务。继续？")) return;
+  withBusy($("btn-rotate"), async () => {
+    const r = await api("/api/rotate", { method: "POST", body: "{}" });
+    const s = r.supervisor || {};
+    toast(`轮换完成：${s.previous || "无"} → ${s.new_generation}`);
+  });
+});
+
+$("btn-redeliver").addEventListener("click", () => {
+  withBusy($("btn-redeliver"), async () => {
+    const r = await api("/api/debug/redeliver-last", { method: "POST", body: "{}" });
+    toast(`重发 ${shortId(r.payload.event_id, 22)}：${r.response.result}（HTTP ${r.http_status}），总数不应增加`);
+  });
+});
+
+// ------------------------------------------------------------ rendering
+function stateBadge(state) {
+  const map = { running: ["running", "运行中"], draining: ["draining", "排空中"], exited: ["exited", "已退出"], starting: ["starting", "启动中"] };
+  const [cls, txt] = map[state] || ["muted", state || "?"];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+function taskBadge(status) {
+  const map = { pending: ["muted", "待领取"], claimed: ["warn", "处理中"], done: ["ok", "已完成"], failed: ["bad", "失败"] };
+  const [cls, txt] = map[status] || ["muted", status];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+function resultBadge(ev) {
+  if (ev.dup_hits > 0 && ev.applied === 1) return `<span class="badge muted">重复×${ev.dup_hits}</span>`;
+  if (ev.applied === 1) return `<span class="badge ok">已入账</span>`;
+  return `<span class="badge warn">暂存</span>`;
+}
+
+function renderGenerations(gens) {
+  const tbody = $("gens-body");
+  if (!gens.length) { tbody.innerHTML = '<tr><td colspan="9" class="muted">尚未有工作进程注册</td></tr>'; return; }
+  tbody.innerHTML = gens.slice().reverse().map((g) => {
+    const alive = g.process_alive;
+    const aliveCell = alive === null
+      ? '<span class="badge muted">未知</span>'
+      : alive ? '<span class="badge ok">● 存活</span>' : `<span class="badge exited">○ 已退出${g.supervisor_exit_code != null ? " rc=" + g.supervisor_exit_code : ""}</span>`;
+    let catchCell = '<span class="badge muted">进行中</span>';
+    if (g.state === "exited") {
+      if (g.caught_up === true) catchCell = '<span class="badge ok">✓ 计数已补齐</span>';
+      else if (g.caught_up === false) catchCell = `<span class="badge warn">等待补齐 ${g.booked}/${g.declared_success ?? "?"}</span>`;
+      else catchCell = '<span class="badge warn">待清点</span>';
+    }
+    const exitCell = g.state === "exited"
+      ? `${fmtTime(g.final_at)}${g.exit_code != null ? " · rc=" + g.exit_code : ""}`
+      : (g.stop_requested ? "收到 SIGTERM" : "—");
+    return `<tr>
+      <td class="mono"><b>${esc(g.id)}</b></td>
+      <td class="mono">${esc(g.worker_name)}</td>
+      <td class="mono">${g.pid ?? "—"}<br>${aliveCell}</td>
+      <td>${stateBadge(g.state)}${g.in_flight ? `<div class="hint">在途 ${g.in_flight}</div>` : ""}</td>
+      <td class="mono" style="color:var(--green);font-weight:700">${g.booked}</td>
+      <td class="mono" style="color:${g.staged_count ? "var(--amber)" : "inherit"}">${g.staged_count}</td>
+      <td class="mono">${g.declared_success ?? "—"}</td>
+      <td>${catchCell}<div class="hint">${exitCell}</div></td>
+      <td class="mono muted">${fmtTime(g.last_heartbeat_at)}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function refresh() {
+  let state;
+  try {
+    state = await api("/api/state");
+  } catch (e) {
+    $("health-dot").className = "dot bad";
+    $("health-text").textContent = "收集端不可达：" + e.message;
+    return;
+  }
+  lastState = state;
+  $("health-dot").className = "dot ok";
+  $("health-text").textContent = "收集端在线 · uptime " + state.uptime.toFixed(0) + "s";
+
+  const pp = $("pause-pill");
+  if (state.paused) { pp.className = "badge warn"; pp.textContent = "⏸ 已暂停（暂存）"; }
+  else { pp.className = "badge ok"; pp.textContent = "▶ 收数中"; }
+  $("btn-pause").textContent = state.paused ? "恢复收数" : "暂停收数";
+  $("btn-pause").className = state.paused ? "green" : "amber";
+
+  const sup = state.supervisor;
+  const sp = $("sup-pill");
+  if (sup) { sp.className = "badge ok"; sp.textContent = `在线 · 当前 ${sup.current_id || "—"} · boot ${sup.boot_id}`; }
+  else { sp.className = "badge bad"; sp.textContent = "不可达（轮换不可用）"; }
+
+  $("stat-total").innerHTML = state.total_success + '<small>件</small>';
+  $("stat-staged").innerHTML = state.staged_total + '<small>条</small>';
+  $("stat-tasks").textContent = `${state.tasks.pending} / ${state.tasks.claimed} / ${state.tasks.done} / ${state.tasks.failed}`;
+  $("stat-dup").innerHTML = state.duplicate_hits + '<small>次</small>';
+
+  renderGenerations(state.generations);
+  renderEvents(state.recent_events);
+  renderLog(state.log);
+  renderSteps(state);
+
+  try {
+    const m = await fetch("/metrics", { cache: "no-store" });
+    $("metrics-pre").textContent = await m.text();
+  } catch (_) { /* keep previous */ }
+
+  try {
+    const tr = await api("/api/tasks/recent?limit=12");
+    renderTasksTable(tr.tasks || []);
+  } catch (_) { /* endpoint may be absent in older runs */ }
+}
+
+function renderEvents(events) {
+  const tbody = $("events-body");
+  if (!events.length) { tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无上报</td></tr>'; return; }
+  tbody.innerHTML = events.map((e) => `<tr>
+    <td class="mono" title="${esc(e.event_id)}">${esc(shortId(e.event_id, 26))}</td>
+    <td class="mono">${esc(e.generation)} #${e.seq}</td>
+    <td>${resultBadge(e)}</td>
+    <td class="mono">${e.dup_hits || 0}</td>
+    <td class="mono muted">${fmtTime(e.received_at)}</td>
+  </tr>`).join("");
+}
+
+function renderTasksTable(tasks) {
+  const tbody = $("tasks-body");
+  if (!tasks.length) { tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无任务</td></tr>'; return; }
+  tbody.innerHTML = tasks.map((t) => {
+    const thumb = t.thumb_url
+      ? `<a class="thumb-link" href="${esc(t.thumb_url)}" target="_blank"><img class="thumb" src="${esc(t.thumb_url)}?t=${t.finished_at || 0}" alt="thumb"></a>`
+      : '<span class="muted">—</span>';
+    return `<tr>
+      <td class="mono" title="${esc(t.id)}">${esc(shortId(t.id, 12))}</td>
+      <td><span class="badge ${t.kind === "delayed" ? "violet" : "muted"}" style="${t.kind==="delayed"?'background:rgba(167,139,250,.16);color:#d3c6ff;border-color:rgba(167,139,250,.4)':''}">${t.kind === "delayed" ? "延时" : "普通"}</span></td>
+      <td>${taskBadge(t.status)}</td>
+      <td class="mono">${esc(t.claimed_by || "—")}</td>
+      <td>${thumb}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderLog(logs) {
+  const tbody = $("log-body");
+  if (!logs.length) { tbody.innerHTML = '<tr><td class="muted">暂无日志</td></tr>'; return; }
+  tbody.innerHTML = logs.map((l) => `<tr>
+    <td class="mono muted" style="white-space:nowrap;width:74px">${fmtTime(l.ts)}</td>
+    <td><span class="badge muted" style="margin-right:8px">${esc(l.kind)}</span>${esc(l.message)}</td>
+  </tr>`).join("");
+}
+
+function markStep(key, done, text) {
+  const li = document.querySelector(`li[data-step="${key}"]`);
+  if (li) li.classList.toggle("done", !!done);
+  const el = $("step-" + key);
+  if (el) el.innerHTML = done ? '<span class="badge ok">✓</span>' : (text ? `<span class="badge muted">${esc(text)}</span>` : "");
+}
+function renderSteps(s) {
+  markStep("dispatch", s.tasks.done > 0 || s.total_success > 0);
+  markStep("pause", s.paused);
+  markStep("rotate", s.generations.length >= 2, s.generations.length ? `${s.generations.length} 代` : "");
+  const exitedOld = s.generations.some((g, i) => g.state === "exited" || g.process_alive === false);
+  markStep("exit", exitedOld);
+  const caught = s.generations.some((g) => g.caught_up === true);
+  markStep("catchup", caught, s.paused ? "恢复后补齐" : "");
+  markStep("restart", false, "脚本验证");
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
