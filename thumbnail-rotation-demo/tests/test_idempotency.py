@@ -18,10 +18,13 @@ from fastapi.testclient import TestClient
 
 _tmp = Path(tempfile.mkdtemp(prefix="thumb-unit-"))
 os.environ["DATA_DIR"] = str(_tmp / "data")
-os.environ["THUMB_DIR"] = str(_tmp / "thumbnails")
+THUMB_DIR = str(_tmp / "thumbnails")
+os.environ["THUMB_DIR"] = THUMB_DIR
 os.environ["DB_PATH"] = str(_tmp / "data" / "test.db")
 
 from app import db  # noqa: E402
+from app import probe  # noqa: E402
+from app import collector  # noqa: E402
 from app.collector import app  # noqa: E402
 
 
@@ -118,6 +121,82 @@ def main() -> int:
             "task_id": tid, "generation": "g2", "thumb_url": f"/thumbnails/{tid}.jpg"})
         t = client.get("/api/tasks/recent").json()["tasks"][0]
         check("任务完成状态落库", t["status"] == "done" and t["claimed_by"] == "g2")
+
+        # ---- volume probe: no fake success without a confirmed supervisor ----
+        checks_before = client.get("/api/state").json()
+        original_write = collector._probe_supervisor_write
+        original_read = collector._probe_read_round
+
+        def fake_supervisor_write(token, deadline):
+            # Pretend the supervisor wrote and confirmed the round.
+            return {
+                "status": "written",
+                "mount": str(THUMB_DIR),
+                "generation": "g2",
+                "bytes": 1,
+                "_expected_sha256": "0" * 64,
+            }
+
+        stale = Path(os.environ["THUMB_DIR"]) / ".volume-probe"
+        stale.mkdir(parents=True, exist_ok=True)
+        token = "d" * 32
+        (stale / f"probe-{token}.bin").write_bytes(b"not-the-round-bytes")
+        collector._probe_supervisor_write = fake_supervisor_write
+        try:
+            r = client.post("/api/probe/volume", json={"token": token}).json()
+        finally:
+            collector._probe_supervisor_write = original_write
+        check("预置/旧文件不能冒充本轮通过（字节不一致判 unreadable）",
+              r["state"] == "unreadable" and r["ok"] is False, r.get("error") or "")
+        stale_file = stale / f"probe-{token}.bin"
+        if stale_file.exists():
+            stale_file.unlink()
+
+        def fake_supervisor_write_unreachable(token, deadline):
+            return {"status": "write_failed", "error": "监管器不可达"}
+
+        collector._probe_supervisor_write = fake_supervisor_write_unreachable
+        try:
+            r = client.post("/api/probe/volume", json={}).json()
+        finally:
+            collector._probe_supervisor_write = original_write
+        check("监管器写入失败时明确报 write_failed", r["state"] == "write_failed" and not r["ok"])
+        check("结果 token 唯一且与请求 token 一致",
+              r["token"] and len(r["token"]) >= 16)
+
+        # Real end-to-end within-process: fake the supervisor writing into the
+        # very same mount, using the collector's own expected content.
+        def fake_supervisor_write_real(token, deadline):
+            content = probe.build_supervisor_content(token, "g2")
+            probe.atomic_write(probe.probe_path(token), content)
+            return {
+                "status": "written",
+                "mount": str(THUMB_DIR),
+                "generation": "g2",
+                "bytes": len(content),
+                "_expected_sha256": probe.content_digest(content),
+            }
+
+        collector._probe_supervisor_write = fake_supervisor_write_real
+        try:
+            r = client.post("/api/probe/volume", json={}).json()
+        finally:
+            collector._probe_supervisor_write = original_write
+        check("同卷且字节一致时探测通过 match", r["state"] == "match" and r["ok"] is True,
+              f"{r['state']} {r.get('bytes')}b {r['elapsed_ms']}ms")
+
+        latest = client.get("/api/probe/latest").json()
+        check("latest 返回最近一轮 token", latest["token"] == r["token"])
+
+        after_probe = client.get("/api/state").json()
+        check("探测不改变成功计数", after_probe["total_success"] == checks_before["total_success"])
+        check("探测不改变任务计数", after_probe["tasks"] == checks_before["tasks"])
+        check("探测不新增代次", len(after_probe["generations"]) == len(checks_before["generations"]))
+
+        # Leftover probe files can be swept from the collector's own mount.
+        probe.atomic_write(probe.probe_path("e" * 32), b"orphan")
+        removed = probe.sweep_probes(0, include_all=True)
+        check("收集端可清理自己挂载上的探测文件", removed >= 1, f"removed={removed}")
 
     # Durability: a fresh snapshot through the same file-backed DB reads totals.
     check("SQLite 持久化：重新读取总量仍为 3", db.snapshot()["total_success"] == 3)

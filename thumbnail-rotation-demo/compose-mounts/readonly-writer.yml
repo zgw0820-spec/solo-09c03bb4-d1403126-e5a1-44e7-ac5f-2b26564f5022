@@ -1,0 +1,15 @@
+# 演示形态 2：写端只读。
+#
+# worker 的 /data/thumbnails 以只读方式挂载同一个 thumbnails 卷。监管器
+# 无法写入本轮探测文件，页面应显示“写入失败”，而不是超时或读不到。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f compose-mounts/readonly-writer.yml up --build
+#
+# 注意：此形态下 worker 也无法写出缩略图；这里只用于验证“检查出图卷”的
+# 写端失败判定，派发任务会失败是预期现象。
+services:
+  worker:
+    volumes:
+      - thumbnails:/data/thumbnails:ro
+      - worker-state:/data/worker-state

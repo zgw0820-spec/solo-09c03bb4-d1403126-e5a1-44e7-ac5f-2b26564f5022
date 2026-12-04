@@ -180,6 +180,19 @@
       </div>
 
       <div class="card">
+        <h2>③ 检查出图卷 <span class="tag">W 端写 → C 端读，字节一致才算通过</span></h2>
+        <div class="row">
+          <button id="btn-probe" class="green">检查出图卷</button>
+          <span id="probe-badge" class="badge muted">尚未检查</span>
+          <span id="probe-ms" class="hint" style="margin:0"></span>
+        </div>
+        <div id="probe-detail" class="hint">监管器在自己挂载的缩略图目录写入本轮专用探测文件；收集端从自己的挂载读取并逐字节比对。最多等 5 秒，不占用出图线程、不改任务与成功计数。</div>
+        <div class="row" style="margin-top:10px">
+          <span class="mono muted" id="probe-mounts" style="font-size:11.5px"></span>
+        </div>
+      </div>
+
+      <div class="card">
         <h2>演练步骤核对 <span class="tag">状态自动更新</span></h2>
         <ul class="steps" id="steps">
           <li data-step="dispatch"><span class="n">1</span><span class="txt">派发任务并看到缩略图生成</span><span class="live" id="step-dispatch"></span></li>
@@ -344,6 +357,82 @@ $("btn-redeliver").addEventListener("click", () => {
   });
 });
 
+// ------------------------------------------------------------ volume probe
+// Each click mints its own round token. A response is only applied if it
+// belongs to the current round; a late answer from a previous round is
+// discarded. The 5 s page deadline is enforced with AbortController.
+const PROBE_PAGE_MS = 5000;
+const PROBE_LABELS = {
+  match: ["ok", "✓ 通过：收集端读到相同字节"],
+  write_failed: ["bad", "✗ 写入失败（监管器未能写出探测文件）"],
+  unreadable: ["bad", "✗ 已写入，但收集端读不到原内容"],
+  timeout: ["warn", "✗ 探测超时（超过 5 秒仍未确认）"],
+};
+let probeRound = 0;
+function newProbeToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function setProbeBadge(kind, text) {
+  const b = $("probe-badge");
+  b.className = "badge " + kind;
+  b.textContent = text;
+}
+function renderProbeResult(r, round) {
+  if (round !== probeRound) return; // late result from an older round
+  const [cls, label] = PROBE_LABELS[r.state] || ["muted", r.state];
+  setProbeBadge(cls, label);
+  $("probe-ms").textContent = `${r.elapsed_ms} ms`;
+  const w = r.write || {};
+  const wtxt = {
+    written: `已写入（${w.bytes ?? "?"} 字节，挂载 ${w.mount || "?"}）`,
+    write_failed: `写入失败：${w.error || r.error || "原因未明"}`,
+    timeout: `写入阶段超时：${w.error || r.error || "原因未明"}`,
+  }[w.status] || (w.status || "—");
+  $("probe-detail").innerHTML =
+    `<div class="mono" style="font-size:11.5px">W: ${esc(wtxt)}</div>` +
+    `<div class="mono" style="font-size:11.5px">C: ${esc(r.error || (r.state === "match" ? "读取一致" : "—"))}</div>` +
+    `<div class="mono muted" style="font-size:11px;margin-top:4px">token ${esc(shortId(r.token, 20))} · W=${esc(w.mount || "?")} · C=${esc(r.collector_mount || "?")}</div>`;
+}
+async function runProbe() {
+  const round = ++probeRound;
+  const token = newProbeToken();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), PROBE_PAGE_MS);
+  const t0 = performance.now();
+  setProbeBadge("running", "检查中…");
+  $("probe-ms").textContent = "";
+  $("probe-detail").textContent = "正在请求监管器写入本轮探测文件，并等待收集端读取…";
+  const btn = $("btn-probe");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/probe/volume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+      signal: ctrl.signal,
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((body && body.error) || `HTTP ${res.status}`);
+    renderProbeResult(body, round);
+  } catch (e) {
+    if (round !== probeRound) return;
+    const timedOut = e.name === "AbortError";
+    const elapsed = Math.round(performance.now() - t0);
+    setProbeBadge(timedOut ? "warn" : "bad", timedOut ? "✗ 探测超时（5 秒）" : "✗ 检查请求失败");
+    $("probe-ms").textContent = `${elapsed} ms`;
+    $("probe-detail").innerHTML =
+      `<div class="mono" style="font-size:11.5px">${esc(timedOut ? "页面 5 秒内未收到结论，已放弃本轮；可立即重试。" : e.message)}</div>` +
+      `<div class="mono muted" style="font-size:11px;margin-top:4px">token ${esc(shortId(token, 20))}（迟到结果将被丢弃）</div>`;
+  } finally {
+    clearTimeout(timer);
+    if (round === probeRound) btn.disabled = false;
+  }
+}
+$("btn-probe").addEventListener("click", runProbe);
+
+
 // ------------------------------------------------------------ rendering
 function stateBadge(state) {
   const map = { running: ["running", "运行中"], draining: ["draining", "排空中"], exited: ["exited", "已退出"], starting: ["starting", "启动中"] };
@@ -425,6 +514,10 @@ async function refresh() {
   renderEvents(state.recent_events);
   renderLog(state.log);
   renderSteps(state);
+  if (state.probe_mounts) {
+    $("probe-mounts").textContent =
+      `W=${state.probe_mounts.supervisor || "?"}  ·  C=${state.probe_mounts.collector || "?"}`;
+  }
 
   try {
     const m = await fetch("/metrics", { cache: "no-store" });

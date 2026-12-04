@@ -3,6 +3,15 @@
 # 打开 http://localhost:8000 即可使用演练页。
 # 停止：docker compose down            （保留数据卷，重启后续算）
 # 彻底重置：docker compose down -v
+#
+# “检查出图卷”三种演示形态（覆盖同一文件，见 README）：
+#   1) 同卷（默认本文件）：collector 与 worker 都挂 thumbnails -> 通过
+#   2) 写端只读：worker 的 /data/thumbnails 以 :ro 挂载 -> 写入失败
+#   3) 两端不同可写卷：collector 挂 collector-thumbs，worker 挂 thumbnails
+#      -> 已写入但收集端读不到原内容
+# 用下面命令切到对应形态：
+#   docker compose -f docker-compose.yml -f compose-mounts/readonly-writer.yml up --build
+#   docker compose -f docker-compose.yml -f compose-mounts/separate-volumes.yml up --build
 services:
   collector:
     build:
@@ -17,6 +26,8 @@ services:
       SELF_URL: http://127.0.0.1:8000
       NORMAL_WORK_SECONDS: "0.6"
       DELAYED_WORK_SECONDS: "10"
+      PROBE_TTL: "10"
+      PROBE_CLEAN_INTERVAL: "1"
     ports:
       - "8000:8000"
     volumes:

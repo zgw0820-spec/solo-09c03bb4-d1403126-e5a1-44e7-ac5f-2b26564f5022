@@ -58,6 +58,22 @@ docker compose down                 # 停止并删除容器，保留命名卷（
 docker compose down -v              # 连同数据卷彻底重置（从零开始）
 ```
 
+### “检查出图卷”三种挂载形态（可启动的 Compose 演示）
+
+页面左侧 ③ 卡片的 **检查出图卷** 按钮会：监管器在它自己挂载的缩略图目录写入
+本轮专用探测文件 → 收集端从自己挂载读取并逐字节比对 → 一致才报通过。
+每种形态都是一个可启动的 Compose 组合（默认 `docker-compose.yml` 即“同卷”）：
+
+| 形态 | 启动命令 | 预期页面结论 |
+|---|---|---|
+| 同卷（默认） | `docker compose up --build` | ✓ 通过：收集端读到相同字节 |
+| 写端只读 | `docker compose -f docker-compose.yml -f compose-mounts/readonly-writer.yml up --build` | ✗ 写入失败（监管器的缩略图挂载 `:ro`） |
+| 两端不同可写卷 | `docker compose -f docker-compose.yml -f compose-mounts/separate-volumes.yml up --build` | ✗ 已写入，但收集端读不到原内容 |
+
+> 后两种形态下 worker 无法写出缩略图（写端只读）或收集端看不到产物（不同卷），
+> 派发任务/看图失败是预期的；它们的用途仅是验证“检查出图卷”的三种判定与挂载路径展示。
+> 检查本身不占出图线程、不派发任务、不改成功计数与暂存计数，可随时在演练中途点击。
+
 > 若宿主 8000/8081 端口被占用，可改 `docker-compose.yml` 的 `ports` 映射。
 > 延时任务默认模拟耗时 10s（`DELAYED_WORK_SECONDS`），想快速演练可在
 > `docker-compose.yml` 的 worker/collector 环境变量里调小（例如 `"3"`，
@@ -109,13 +125,20 @@ bash scripts/stop_local.sh                    # 回收监管器/收集端/所有
 ## 自动校验
 
 ```bash
-# 进程内幂等 / 暂停 / 补齐 / Prometheus 渲染（23 项断言，秒级）
+# 进程内幂等 / 暂停 / 补齐 / Prometheus 渲染 / 探测（32 项断言，秒级）
 .venv/bin/python tests/test_idempotency.py
 
 # 全流程 E2E：在 /tmp 建隔离数据目录，真实拉起 collector + supervisor + worker，
 # 用 3s 延时任务跑完整剧本，含幂等重放、暂停-轮换-排空-恢复补齐、
-# 两次收集端重启与补发去重、7 张缩略图尺寸校验（45 项检查，约 1 分钟）
+# 两次收集端重启与补发去重、同卷探测、7 张缩略图尺寸校验（49 项检查，约 1 分钟）
 .venv/bin/python scripts/e2e_check.py
+
+# 出图卷探测专项 E2E：真实拉起进程并按需布置“同卷 / 写端只读 / 两端不同卷 /
+# 监管器停 / 监管器挂起 / 收集端中途重启”等场景（39 项检查，约 40 秒）
+.venv/bin/python scripts/probe_e2e_check.py
+
+# 页面探测按钮的 DOM/交互检查（需要 jsdom；26 项，秒级）
+JSDOM_PATH=<jsdom 安装目录> node scripts/page_probe_check.js
 ```
 
 E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保留目录并打印各服务日志尾部。
@@ -157,6 +180,8 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
 | `POST /api/tasks/complete` / `/fail` | 任务终态回写 |
 | `POST /api/control/pause` | `{paused: true/false}`；恢复时返回 `applied_on_resume` |
 | `POST /api/rotate` | 收集端代理监管器轮换 |
+| `POST /api/probe/volume` | 检查出图卷：`{token?}`，返回 `state=match\|write_failed\|unreadable\|timeout`、`write`/`read` 细节与 `elapsed_ms` |
+| `GET /api/probe/latest` | 最近一轮探测结果（含 token） |
 | `POST /api/reports` | 幂等上报（返回 `accepted` / `duplicate` 及 `applied/staged`） |
 | `POST /api/generations/register` · `/heartbeat` · `/finalize` | 代次注册 / 心跳 / 优雅退出清点 |
 | `POST /api/debug/redeliver-last` | 页面按钮：经 HTTP 重放最近一条事件 |
@@ -175,12 +200,37 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
 | `NORMAL_WORK_SECONDS` / `DELAYED_WORK_SECONDS` | `0.6` / `12.0` | 两类任务的模拟处理时长（渲染本身真实） |
 | `WORKER_THREADS` | `2` | 每个代次的并发任务线程数 |
 | `HEARTBEAT_INTERVAL` | `2.0` | 心跳间隔 |
+| `PROBE_DIR` | `THUMB_DIR/.volume-probe` | 探测文件目录（必须位于两端各自挂载的缩略图卷上） |
+| `PROBE_BUDGET` | `4.5` | 收集端单轮探测总预算（低于页面 5s 上限，按阶段截断） |
+| `PROBE_TTL` / `PROBE_CLEAN_INTERVAL` | `10.0` / `1.0` | 监管器清理残留探测文件的阈值与扫描周期 |
+
+## 检查出图卷（卷挂载自检）设计
+
+- **谁写谁读**：收集端每轮生成唯一 token，调用监管器 `POST /probe/write`；监管器把
+  `probe-<token>.bin` 写进 **自己挂载** 的 `THUMB_DIR/.volume-probe/`（先写 `.tmp`
+  再 rename，避免读到半截文件），并在响应里回传落盘字节的 SHA-256。收集端随后只在
+  **自己挂载** 的同名路径上轮询，按 token 文件逐字节比对，一致才算通过。
+- **三种失败互不混淆**：`write_failed`（监管器自检发现挂载不可写 / 写请求失败 /
+  写入后回读与请求字节不一致）、`unreadable`（监管器确认已写入，但收集端在本轮
+  预算内看不到同名文件，或内容与请求字节不同）、`timeout`（监管器不可达或响应挂起，
+  或在整个预算内无法确认）。页面文案分别对应“写入失败”“已写但读不到原内容”“探测超时”。
+- **5 秒上限**：收集端内部预算 `PROBE_BUDGET=4.5s`（按能力检查/写入/读取分段截断），
+  页面另有 `AbortController` 的 5000ms 硬上限；两者都到点会明确报超时，不会无限转圈。
+- **迟到结果不替本轮作答**：每次点击生成新 token 并自增轮次号；页面只接受“轮次号 +
+  token 都匹配当前轮”的响应，旧轮迟到的响应直接丢弃。收集端也强制要求先得到本轮
+  `written` 确认才读取，预置/残留文件无法冒充通过。
+- **收集端中途重启也不留文件**：监管器的清理线程每 `PROBE_CLEAN_INTERVAL`（默认 1s）
+  扫掉超过 `PROBE_TTL`（默认 10s）的探测文件；收集端启动时清空自己挂载上的探测目录，
+  并调用监管器 `POST /probe/reset` 立即清空写端；监管器自身启动时也先清一次。
+- **不碰业务状态**：探测只新增控制日志一条（`volume_probe`），不读写 `tasks`、
+  `generations`、`report_events`，也不占用 worker 的任务线程；因此在暂停、轮换、
+  旧代排空期间点击都不会影响计数与出图。
 
 ## 本次交付的验证记录
 
 在交付环境（Debian 12、Python 3.11.2、无 Docker 引擎套接字的沙箱容器）中实际执行：
 
-- `tests/test_idempotency.py`：**23 项断言全部通过**（幂等、暂停暂存、恢复补齐、
+- `tests/test_idempotency.py`：原有 **23 项断言全部通过**（幂等、暂停暂存、恢复补齐、
   旧代退出后迟到事件、队列原子领取、SQLite 持久化、Prometheus 文本）。
 - `scripts/e2e_check.py`：**45 项检查全部通过、退出码 0**。真实拉起
   collector / supervisor / g1 / g2 进程并完成：3 个普通任务真实出图且可经
@@ -189,6 +239,28 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
   恢复一次性补齐 4 条暂存、g1 `booked==declared==5`；全局 7 件与指标一致；
   旧代退出后重发其末事件为 duplicate；**收集端两次重启后总量续算为 7、重放 7 条
   事件全部 duplicate**；暂停状态跨重启保持；7 张 JPEG 均为 192×144。
+- 本次新增“检查出图卷”后的追加验证（同一环境实测）：
+  - `scripts/probe_e2e_check.py`：**39 项检查全部通过、退出码 0**，真实子进程 +
+    刻意布置的挂载形态覆盖：同卷 `match`（100ms 级返回、W/C 路径均上报）；
+    写端 `:ro`/权限不足 → `write_failed`（7ms）；两端不同可写卷 → `unreadable`
+    （已写入但收集端读不到，进展到预算 4.5s 后返回，<5s）；监管器被停 → `write_failed`；
+    监管器 TCP 挂起不应答 → `timeout`（约 0.2s，远低于 5s）；人为写入孤儿探测文件后
+    重启收集端 → 探测目录被清空、重启后探测仍 `match`；`/api/probe/latest` 只保留
+    最近一轮 token；探测前后成功计数/任务计数/代次与在途数均不变。
+  - `tests/test_idempotency.py` 追加 9 项进程内断言（预置同名文件字节不一致判
+    `unreadable`、监管器不可达判 `write_failed`、同卷真写读判 `match`、探测不改
+    计数/任务/代次、latest token、清理探测文件），**全部通过**。
+  - `scripts/e2e_check.py` 追加 4 项：完整轮换剧本结束后同卷探测 `match`、
+    立即重试换新 token 仍 `match`、探测前后 `total_success` 与任务计数完全一致；
+    现共 **49 项检查全部通过**。
+  - `scripts/page_probe_check.js`（jsdom，26 项全部通过）：按钮存在与初始态、请求
+    携带新 token、四种结论的徽标/原因/耗时渲染、**5 秒到点自动判超时且按钮立即可点**、
+    快速连点两轮时旧轮迟到响应被丢弃而不覆盖新轮、失败后可立即重试并成功、
+    探测后页面成功计数显示不变。
+  - 三种 Compose 形态（默认 / `compose-mounts/readonly-writer.yml` /
+    `compose-mounts/separate-volumes.yml`）均用 Docker Compose v2.32.4 的
+    `config` 校验通过：只读形态渲染出 `/data/thumbnails: read_only: true`，
+    不同卷形态渲染出 `collector-thumbs` 与 `thumbnails` 两个独立卷。
 - `scripts/run_local.sh` + 手动冒烟：脚本拉起整套栈，页面 / API / 指标正常，
   经收集端触发轮换后 g1 优雅退出且 `caught_up=true`、g2 存活；
   `scripts/stop_local.sh` 验证可回收全部进程、释放 8000/8081 端口并清理 pid 文件
@@ -207,8 +279,10 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
   没有 Docker 守护进程 / `/var/run/docker.sock`，也无 root 安装引擎，因此无法
   构建镜像或启动 Compose 栈。Dockerfile 基于 `python:3.11-slim` + 预编译 Pillow
   wheel，Compose 的服务名、网络、环境变量、卷与健康检查均按本地已验证的同一套
-  入口和契约编写，并通过了 `compose config` 校验；但镜像构建与容器网络内的
-  端到端运行仍需在有 Docker 的宿主上执行一次（命令见上，预期与本地 E2E 同构）。
+  入口和契约编写，并通过了 `compose config` 校验（含新增的只读/不同卷两种
+  overlay）；但镜像构建与容器网络内的端到端运行仍需在有 Docker 的宿主上执行一次
+  （命令见上，预期与本地 E2E 同构）。三种挂载形态的行为已在本地用等效的
+  “权限只读目录 / 两个不同目录”真实进程替代验证。
 - 未做真实浏览器（Chrome/Firefox）截图级点击验证；页面逻辑用 jsdom 与语法检查
   覆盖，CSS 布局未在多浏览器下实测。
 - 演练聚焦单收集端 + 单监管器 + 每代 2 线程的小规模剧本；未引入 Redis/消息队列，

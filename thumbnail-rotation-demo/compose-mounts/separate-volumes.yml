@@ -1,0 +1,22 @@
+# 演示形态 3：两端挂不同的可写卷。
+#
+# collector 与 worker 各自挂一个不同的可写命名卷。监管器能正常写入自己
+# 的卷，但收集端在自己的卷上永远读不到该文件，页面应显示“已写入，但收集端
+# 读不到原内容”。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f compose-mounts/separate-volumes.yml up --build
+#
+# 注意：此形态下缩略图也无法被收集端提供，属于预期现象。
+services:
+  collector:
+    volumes:
+      - collector-data:/data
+      - collector-thumbs:/data/thumbnails
+  worker:
+    volumes:
+      - thumbnails:/data/thumbnails
+      - worker-state:/data/worker-state
+
+volumes:
+  collector-thumbs:

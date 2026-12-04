@@ -122,7 +122,9 @@ class Stack:
                 "HEARTBEAT_INTERVAL": "1",
                 "POLL_INTERVAL": "0.3",
                 "PYTHONUNBUFFERED": "1",
-                "PYTHONPATH": str(ROOT),
+                "PYTHONPATH": ":".join(
+                    p for p in (os.environ.get("PYTHONPATH", ""), str(ROOT)) if p
+                ),
             }
         )
         self.collector_proc: subprocess.Popen | None = None
@@ -479,7 +481,25 @@ def main() -> int:
                       resume2["applied_on_resume"] == 0
                       and stack.client.get("/api/state").json()["total_success"] == 7)
 
-        print("\n== 10. 图片产物核对 ==")
+        print("\n== 10. 检查出图卷：同卷应通过且不动计数 ==")
+        before_probe = stack.client.get("/api/state").json()
+        pr = stack.client.post("/api/probe/volume", json={}).json()
+        checker.check("同卷探测通过（W 写、C 读字节一致）",
+                      pr["state"] == "match" and pr["ok"] is True,
+                      json.dumps({k: pr.get(k) for k in ("state", "elapsed_ms", "error")},
+                                 ensure_ascii=False))
+        checker.check("探测在 5 秒预算内返回", pr["elapsed_ms"] <= 5000,
+                      f"elapsed={pr['elapsed_ms']}ms")
+        pr2 = stack.client.post("/api/probe/volume", json={}).json()
+        checker.check("立即重试得到新一轮 token 且仍通过",
+                      pr2["token"] != pr["token"] and pr2["state"] == "match")
+        after_probe = stack.client.get("/api/state").json()
+        checker.check("探测不改变成功计数与任务计数",
+                      after_probe["total_success"] == before_probe["total_success"]
+                      and after_probe["tasks"] == before_probe["tasks"],
+                      f"total={after_probe['total_success']}")
+
+        print("\n== 11. 图片产物核对 ==")
         files = list(stack.thumb.glob("*.jpg"))
         checker.check("全部任务的缩略图文件落盘（3+2+2=7）", len(files) == 7, f"jpg count={len(files)}")
         for f in files:
